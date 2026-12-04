@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 import typing
 from collections.abc import Callable, Iterable
 
@@ -46,7 +47,11 @@ from .model import (
     get_sparse_topk_buffer_width,
     get_spec_layer_idx_from_weight_name,
 )
+
 logger = init_logger(__name__)
+
+# Prototype switch: 1 prune (default), 0 stock, check compare both (eager only).
+_PRUNE_MODE = os.environ.get("VLLM_GLM_MTP_PRUNE", "1")
 
 if typing.TYPE_CHECKING:
     from ..nvidia.specialized_decode.runtime.draft import SpecializedDraft
@@ -94,9 +99,9 @@ class Glm5NextMultiTokenPredictorLayer(nn.Module):
         previous_hidden_states: torch.Tensor,
         inputs_embeds: torch.Tensor | None = None,
         spec_step_index: int = 0,
+        keep_rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
         assert inputs_embeds is not None
-       
         # Fused: zero pos-0 embeds + enorm(embeds) + hnorm(prev) + cat -> [N, 2H].
         eh_input = fused_eh_norm(
             positions,
@@ -107,6 +112,10 @@ class Glm5NextMultiTokenPredictorLayer(nn.Module):
             self.enorm.variance_epsilon,
         )
         hidden_states = self.eh_proj(eh_input)
+        if keep_rows is not None:
+            if _PRUNE_MODE == "check" and not torch.cuda.is_current_stream_capturing():
+                return self._check_kept_rows(positions, hidden_states, keep_rows)
+            return self._forward_kept_rows(positions, hidden_states, keep_rows)
         # Fuse the residual add and final RMSNorm. Glm5NextMoE already performs
         # its all-reduce, so no collective is needed here. The post-norm result
         # feeds both draft logits and the next recycled hidden state.
@@ -115,6 +124,50 @@ class Glm5NextMultiTokenPredictorLayer(nn.Module):
         )
         hidden_states, _ = self.shared_head.norm(hidden_states, residual=residual)
         return hidden_states, hidden_states
+
+    def _forward_kept_rows(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        rows: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The MTP block with every row through attention, which writes every
+        row's KV and indexer cache, and only `rows` after it."""
+        block = self.mtp_block
+        num_tokens = hidden_states.shape[0]
+        residual = hidden_states[rows]
+        x = block.input_layernorm(hidden_states)
+        attn_out = block.self_attn.mla_attn(positions, x, skip_o_proj=True)
+        x = block.self_attn.o_proj(attn_out[rows])[0]
+        x, residual = block.post_attention_layernorm(x, residual=residual)
+        x = block.mlp(x)
+        x, _ = self.shared_head.norm(x, residual=residual)
+        # Rows outside `rows` stay uninitialized; the caller reads only `rows`.
+        out = x.new_empty((num_tokens, x.shape[1]))
+        out.index_copy_(0, rows, x)
+        return out, out
+
+    def _check_kept_rows(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        rows: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run the pruned and the stock block, log how far the kept rows
+        differ, and return the stock result."""
+        pruned, _ = self._forward_kept_rows(positions, hidden_states, rows)
+        stock, residual, _, _ = self.mtp_block(
+            positions=positions, hidden_states=hidden_states, residual=None
+        )
+        stock, _ = self.shared_head.norm(stock, residual=residual)
+        a, b = pruned[rows].float(), stock[rows].float()
+        logger.info(
+            "MTP prune check: rows=%d max_abs=%.3e rel=%.3e",
+            rows.numel(),
+            (a - b).abs().max().item(),
+            ((a - b).norm() / b.norm()).item(),
+        )
+        return stock, stock
 
 
 class Glm5NextMultiTokenPredictor(nn.Module):
@@ -153,6 +206,7 @@ class Glm5NextMultiTokenPredictor(nn.Module):
         self.specialized_decode_config = specialized_decode_config(vllm_config)
         self.specialized_decode: SpecializedDraft | None = None
         self.prefill_rows: torch.Tensor | None = None
+        self.prefill_num_reqs: int | None = None
 
     def _specialized_draft(self) -> "SpecializedDraft | None":
         if self.specialized_decode_config is None:
@@ -171,6 +225,18 @@ class Glm5NextMultiTokenPredictor(nn.Module):
     def set_prefill_rows(self, rows: torch.Tensor) -> None:
         """The speculator's [max_num_reqs] last-token rows of a draft prefill."""
         self.prefill_rows = rows
+
+    def set_prefill_num_reqs(self, num_reqs: int | None) -> None:
+        """Request count of the draft prefill in progress, None outside it."""
+        self.prefill_num_reqs = num_reqs
+
+    def _keep_rows(self, num_tokens: int) -> torch.Tensor | None:
+        n = self.prefill_num_reqs
+        if _PRUNE_MODE == "0" or n is None or self.prefill_rows is None:
+            return None
+        if n >= num_tokens:  # one token per request: nothing to drop
+            return None
+        return self.prefill_rows[:n]
 
     def set_skip_topk(self, skip: bool):
         # index_share_for_mtp_iteration: step 0 computes top-k, steps 1+ reuse.
@@ -217,6 +283,7 @@ class Glm5NextMultiTokenPredictor(nn.Module):
             previous_hidden_states,
             inputs_embeds,
             current_step_idx,
+            keep_rows=self._keep_rows(previous_hidden_states.shape[0]),
         )
 
     def compute_logits(
