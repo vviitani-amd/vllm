@@ -3,6 +3,7 @@
 import os
 import typing
 from collections.abc import Callable, Iterable
+from contextlib import contextmanager
 
 import torch
 import torch.nn as nn
@@ -10,6 +11,7 @@ import torch.nn as nn
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import VllmConfig
 from vllm.config.kernel import NATIVE_MEGA_MOE_BACKENDS
+from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import (
     fused_moe_make_expert_params_mapping,
@@ -30,12 +32,14 @@ from vllm.model_executor.models.utils import (
     get_fused_shared_expert_layers,
     maybe_prefix,
 )
+from vllm.models.common.ops import fused_q_kv_rmsnorm
 from vllm.models.glm5next.nvidia.ops.fused_eh_norm import fused_eh_norm
 from vllm.models.glm5next.nvidia.specialized_decode.runtime import (
     specialized_decode_config,
 )
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
+from vllm.utils.torch_utils import _encode_layer_name
 
 from .model import (
     Glm5NextDecoderLayer,
@@ -50,11 +54,41 @@ from .model import (
 
 logger = init_logger(__name__)
 
-# Prototype switch: 1 prune (default), 0 stock, check compare both (eager only).
+# Prototype switch: 0 stock, 1 stage 1 (default), 2 stage 2,
+# check / check2 compare (eager only).
 _PRUNE_MODE = os.environ.get("VLLM_GLM_MTP_PRUNE", "1")
 
 if typing.TYPE_CHECKING:
     from ..nvidia.specialized_decode.runtime.draft import SpecializedDraft
+
+
+@contextmanager
+def _kept_row_attention_context(layer_name: str, attn_metadata: typing.Any):
+    """Point one attention layer at `attn_metadata` and suppress its cache
+    write, which already ran for every row."""
+    ctx = get_forward_context()
+    assert isinstance(ctx.attn_metadata, dict) and isinstance(ctx.slot_mapping, dict)
+    saved = ctx.attn_metadata[layer_name], ctx.slot_mapping.get(layer_name)
+    ctx.attn_metadata[layer_name] = attn_metadata
+    ctx.slot_mapping[layer_name] = None
+    try:
+        yield
+    finally:
+        ctx.attn_metadata[layer_name], ctx.slot_mapping[layer_name] = saved
+
+
+def _check_kept_row_attn_supported(mla, attn, kept_attn_md) -> None:
+    """_attention_kept_rows repeats only the branch of
+    MultiHeadLatentAttentionWrapper.forward that this configuration takes."""
+    assert mla.q_lora_rank is not None and mla.fuse_qkv_rmsnorm
+    assert mla.rotary_emb is None and mla.g_proj is None
+    assert not mla.dcp_q_replicate
+    assert mla.is_sparse and mla.indexer is not None
+    assert attn.hisparse_cache is None and not attn.use_pcp
+    # The write is skipped for a None slot mapping only in the custom-op path.
+    assert not attn.use_direct_call
+    assert attn.kv_sharing_target_layer_name is None
+    assert getattr(kept_attn_md, "shardq", None) is None
 
 
 class Glm5NextMultiTokenPredictorLayer(nn.Module):
@@ -91,6 +125,7 @@ class Glm5NextMultiTokenPredictorLayer(nn.Module):
             topk_indices_buffer=topk_indices_buffer,
             is_mtp_layer=True,
         )
+        self._kept_attn_checked = False
 
     def forward(
         self,
@@ -100,6 +135,7 @@ class Glm5NextMultiTokenPredictorLayer(nn.Module):
         inputs_embeds: torch.Tensor | None = None,
         spec_step_index: int = 0,
         keep_rows: torch.Tensor | None = None,
+        kept_attn_md: typing.Any = None,
     ) -> torch.Tensor:
         assert inputs_embeds is not None
         # Fused: zero pos-0 embeds + enorm(embeds) + hnorm(prev) + cat -> [N, 2H].
@@ -115,7 +151,9 @@ class Glm5NextMultiTokenPredictorLayer(nn.Module):
         if keep_rows is not None:
             if _PRUNE_MODE == "check" and not torch.cuda.is_current_stream_capturing():
                 return self._check_kept_rows(positions, hidden_states, keep_rows)
-            return self._forward_kept_rows(positions, hidden_states, keep_rows)
+            return self._forward_kept_rows(
+                positions, hidden_states, keep_rows, kept_attn_md
+            )
         # Fuse the residual add and final RMSNorm. Glm5NextMoE already performs
         # its all-reduce, so no collective is needed here. The post-norm result
         # feeds both draft logits and the next recycled hidden state.
@@ -130,15 +168,23 @@ class Glm5NextMultiTokenPredictorLayer(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         rows: torch.Tensor,
+        kept_attn_md: typing.Any = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """The MTP block with every row through attention, which writes every
-        row's KV and indexer cache, and only `rows` after it."""
+        row's KV and indexer cache, and only `rows` after it. With
+        `kept_attn_md` (stage 2), the query side of attention runs on `rows`
+        only."""
         block = self.mtp_block
         num_tokens = hidden_states.shape[0]
         residual = hidden_states[rows]
         x = block.input_layernorm(hidden_states)
-        attn_out = block.self_attn.mla_attn(positions, x, skip_o_proj=True)
-        x = block.self_attn.o_proj(attn_out[rows])[0]
+        if kept_attn_md is None:
+            attn_out = block.self_attn.mla_attn(positions, x, skip_o_proj=True)[rows]
+        elif _PRUNE_MODE == "check2":
+            attn_out = self._check_kept_attention(positions, x, rows, kept_attn_md)
+        else:
+            attn_out = self._attention_kept_rows(positions, x, rows, kept_attn_md)
+        x = block.self_attn.o_proj(attn_out)[0]
         x, residual = block.post_attention_layernorm(x, residual=residual)
         x = block.mlp(x)
         x, _ = self.shared_head.norm(x, residual=residual)
@@ -168,6 +214,82 @@ class Glm5NextMultiTokenPredictorLayer(nn.Module):
             ((a - b).norm() / b.norm()).item(),
         )
         return stock, stock
+
+    def _attention_kept_rows(
+        self,
+        positions: torch.Tensor,
+        x: torch.Tensor,
+        rows: torch.Tensor,
+        kept_attn_md: typing.Any,
+    ) -> torch.Tensor:
+        """MLA with the cache-write side on every row and the query side on
+        `rows`, attending with one-query-per-request metadata."""
+        mla = self.mtp_block.self_attn.mla_attn  # MultiHeadLatentAttentionWrapper
+        attn = mla.mla_attn  # MLAAttention
+        num_kept = rows.shape[0]
+        if not self._kept_attn_checked:
+            _check_kept_row_attn_supported(mla, attn, kept_attn_md)
+            self._kept_attn_checked = True
+        # TEMP: stage 2 bring-up
+        logger.info("MTP stage 2 active: rows=%d of %d", num_kept, x.shape[0])
+
+        # Every row: the inputs of the KV cache and the indexer.
+        qkv_lora = mla.fused_qkv_a_proj(x)[0]
+        q_c, kv_lora = qkv_lora.split(
+            [mla.q_lora_rank, mla.kv_lora_rank + mla.qk_rope_head_dim], dim=-1
+        )
+        kv_c, k_pe = kv_lora.split([mla.kv_lora_rank, mla.qk_rope_head_dim], dim=-1)
+        q_c, kv_c_normed = fused_q_kv_rmsnorm(
+            q_c,
+            kv_c,
+            mla.q_a_layernorm.weight.data,
+            mla.kv_a_layernorm.weight.data,
+            mla.q_a_layernorm.variance_epsilon,
+        )
+        k_pe = k_pe.unsqueeze(1)
+        if not mla.skip_topk:
+            mla.indexer(x, q_c, positions, mla.indexer_rope_emb)
+        attn.impl.record_logical_topk_ready()
+        torch.ops.vllm.unified_mla_kv_cache_update(
+            kv_c_normed,
+            k_pe,
+            _encode_layer_name(attn.layer_name),
+            attn.kv_cache_dtype,
+            attn._k_scale,
+        )
+
+        # Kept rows only.
+        topk = mla.topk_indices_buffer
+        topk[:num_kept] = topk[rows]
+        q = mla.q_b_proj(q_c[rows])[0].view(-1, mla.num_heads, mla.qk_head_dim)
+        with _kept_row_attention_context(attn.layer_name, kept_attn_md):
+            return attn(
+                q,
+                kv_c_normed[rows],
+                k_pe[rows],
+                output_shape=(num_kept, mla.num_heads * mla.v_head_dim),
+            )
+
+    def _check_kept_attention(
+        self,
+        positions: torch.Tensor,
+        x: torch.Tensor,
+        rows: torch.Tensor,
+        kept_attn_md: typing.Any,
+    ) -> torch.Tensor:
+        """Run stage 1's attention on every row, then stage 2's on `rows`, log
+        how far the kept rows differ, and return stage 2's result."""
+        full = self.mtp_block.self_attn.mla_attn(positions, x, skip_o_proj=True)
+        pruned = self._attention_kept_rows(positions, x, rows, kept_attn_md)
+        a, b = pruned.float(), full[rows].float()
+        logger.info(
+            "MTP stage 2 check: rows=%d max_pos=%d max_abs=%.3e rel=%.3e",
+            rows.numel(),
+            positions[rows].max().item(),
+            (a - b).abs().max().item(),
+            ((a - b).norm() / b.norm()).item(),
+        )
+        return pruned
 
 
 class Glm5NextMultiTokenPredictor(nn.Module):
@@ -207,6 +329,8 @@ class Glm5NextMultiTokenPredictor(nn.Module):
         self.specialized_decode: SpecializedDraft | None = None
         self.prefill_rows: torch.Tensor | None = None
         self.prefill_num_reqs: int | None = None
+        self.kept_row_attn_metadata: typing.Any = None
+        self.topk_compacted = False
 
     def _specialized_draft(self) -> "SpecializedDraft | None":
         if self.specialized_decode_config is None:
@@ -229,6 +353,18 @@ class Glm5NextMultiTokenPredictor(nn.Module):
     def set_prefill_num_reqs(self, num_reqs: int | None) -> None:
         """Request count of the draft prefill in progress, None outside it."""
         self.prefill_num_reqs = num_reqs
+
+    @property
+    def wants_kept_row_attn(self) -> bool:
+        return _PRUNE_MODE in ("2", "check2") and len(self._mtp_layers) == 1
+
+    @property
+    def kept_row_attn_layer_name(self) -> str:
+        return self._mtp_mla_attns[0].mla_attn.layer_name
+
+    def set_kept_row_attn_metadata(self, attn_metadata: typing.Any) -> None:
+        """One-query metadata for the draft prefill in progress, None outside it."""
+        self.kept_row_attn_metadata = attn_metadata
 
     def _keep_rows(self, num_tokens: int) -> torch.Tensor | None:
         n = self.prefill_num_reqs
@@ -277,13 +413,18 @@ class Glm5NextMultiTokenPredictor(nn.Module):
                 )
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
+        keep_rows = self._keep_rows(previous_hidden_states.shape[0])
+        kept_attn_md = self.kept_row_attn_metadata if keep_rows is not None else None
+        if kept_attn_md is not None:
+            self.topk_compacted = True
         return self._mtp_layers[current_step_idx](
             input_ids,
             positions,
             previous_hidden_states,
             inputs_embeds,
             current_step_idx,
-            keep_rows=self._keep_rows(previous_hidden_states.shape[0]),
+            keep_rows=keep_rows,
+            kept_attn_md=kept_attn_md,
         )
 
     def compute_logits(
