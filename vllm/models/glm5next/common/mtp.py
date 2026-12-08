@@ -229,8 +229,9 @@ class Glm5NextMultiTokenPredictorLayer(nn.Module):
         rows differ, and return the second result."""
         outs = []
         for _ in range(2):
+            # The block's fused residual add writes into its input.
             out, residual, _, _ = self.mtp_block(
-                positions=positions, hidden_states=hidden_states, residual=None
+                positions=positions, hidden_states=hidden_states.clone(), residual=None
             )
             out, _ = self.shared_head.norm(out, residual=residual)
             outs.append(out.clone())
