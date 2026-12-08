@@ -7,14 +7,11 @@ import torch
 import torch.nn as nn
 
 from vllm.config.compilation import CUDAGraphMode
-from vllm.logger import init_logger
 from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
 from vllm.v1.worker.gpu.spec_decode.eagle.utils import load_eagle_model
 from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
     TargetDependentARSpeculator,
 )
-
-logger = init_logger(__name__)
 
 
 class MTPSpeculator(TargetDependentARSpeculator):
@@ -118,24 +115,6 @@ class MTPSpeculator(TargetDependentARSpeculator):
             self._kept_seq_lens = torch.zeros(
                 self.max_num_reqs, dtype=torch.int32, device=self.device
             )
-
-            # TEMP: stage 2 bring-up
-            def builders(groups_by_kv_group):
-                return [
-                    (g.backend.get_name(), id(g.get_metadata_builder()))
-                    for groups in groups_by_kv_group
-                    for g in groups
-                    if layer_name in g.layer_names
-                ]
-
-            # TEMP: stage 2 bring-up
-            logger.info(
-                "MTP stage 2 builders for %s: %d group(s), draft %s, target %s",
-                layer_name,
-                sum(1 for groups in self._kept_attn_groups if groups),
-                builders(self.attn_groups),
-                builders(self.target_attn_groups),
-            )
         assert self._kept_attn_batch is not None
         rows = self.last_token_indices[:num_reqs]
         positions = self.input_buffers.positions[rows]
@@ -169,11 +148,6 @@ class MTPSpeculator(TargetDependentARSpeculator):
         if getattr(predictor, "topk_compacted", False):
             # The model compacted the top-k before attention.
             predictor.topk_compacted = False
-            # TEMP: stage 2 bring-up
-            logger.info_once(
-                "MTP stage 2: model compacted the top-k, sharing %s",
-                self.share_mtp_topk_indices,
-            )
             return
         # Step 0 (prefill) wrote topk indices for every query token in the
         # multi-token batch. Compact them down to each request's last token so

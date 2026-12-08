@@ -55,7 +55,7 @@ from .model import (
 logger = init_logger(__name__)
 
 # Prototype switch: 0 stock, 1 stage 1 (default), 2 stage 2,
-# check / check2 / check0 (stock twice) compare (eager only).
+# check / check2 compare (eager only).
 _PRUNE_MODE = os.environ.get("VLLM_GLM_MTP_PRUNE", "1")
 
 if typing.TYPE_CHECKING:
@@ -151,9 +151,6 @@ class Glm5NextMultiTokenPredictorLayer(nn.Module):
         if keep_rows is not None:
             if _PRUNE_MODE == "check" and not torch.cuda.is_current_stream_capturing():
                 return self._check_kept_rows(positions, hidden_states, keep_rows)
-            # TEMP: stage 2 bring-up
-            if _PRUNE_MODE == "check0" and not torch.cuda.is_current_stream_capturing():
-                return self._check_stock_twice(positions, hidden_states, keep_rows)
             return self._forward_kept_rows(
                 positions, hidden_states, keep_rows, kept_attn_md
             )
@@ -218,32 +215,6 @@ class Glm5NextMultiTokenPredictorLayer(nn.Module):
         )
         return stock, stock
 
-    # TEMP: stage 2 bring-up
-    def _check_stock_twice(
-        self,
-        positions: torch.Tensor,
-        hidden_states: torch.Tensor,
-        rows: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Run the stock block twice on the same input, log how far the kept
-        rows differ, and return the second result."""
-        outs = []
-        for _ in range(2):
-            # The block's fused residual add writes into its input.
-            out, residual, _, _ = self.mtp_block(
-                positions=positions, hidden_states=hidden_states.clone(), residual=None
-            )
-            out, _ = self.shared_head.norm(out, residual=residual)
-            outs.append(out.clone())
-        a, b = outs[0][rows].float(), outs[1][rows].float()
-        logger.info(
-            "MTP prune check0: rows=%d max_abs=%.3e rel=%.3e",
-            rows.numel(),
-            (a - b).abs().max().item(),
-            ((a - b).norm() / b.norm()).item(),
-        )
-        return outs[1], outs[1]
-
     def _attention_kept_rows(
         self,
         positions: torch.Tensor,
@@ -259,8 +230,6 @@ class Glm5NextMultiTokenPredictorLayer(nn.Module):
         if not self._kept_attn_checked:
             _check_kept_row_attn_supported(mla, attn, kept_attn_md)
             self._kept_attn_checked = True
-        # TEMP: stage 2 bring-up
-        logger.info("MTP stage 2 active: rows=%d of %d", num_kept, x.shape[0])
 
         # Every row: the inputs of the KV cache and the indexer.
         qkv_lora = mla.fused_qkv_a_proj(x)[0]
